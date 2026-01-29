@@ -28,8 +28,10 @@ def fetch_copper_market_data():
         "CL=F": "crude_oil_wti",
         "RIO": "rio_tinto",
         "FCX": "freeport_mcmoran",
+        "BHP": "bhp_group",
         "^GSPC": "sp500",
         "^TNX": "treasury_10y_yield",
+        "VALE": "vale_iron_ore",
     }
 
     print("Fetching data from Yahoo Finance...")
