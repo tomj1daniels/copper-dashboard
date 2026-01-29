@@ -5,10 +5,13 @@ Interactive visualization of copper market drivers and indicators.
 
 import streamlit as st
 import pandas as pd
+import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from pathlib import Path
+from datetime import timedelta
+from sklearn.linear_model import LinearRegression
 
 # Project paths
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -37,6 +40,139 @@ def load_data():
 def calculate_correlations(df):
     """Calculate correlation matrix."""
     return df.corr()
+
+
+def build_forecast_model(df):
+    """Build a simple regression model for copper price forecasting."""
+    # Prepare features - use lagged indicators
+    df_model = df.copy()
+
+    # Create lagged features (1-year lag)
+    lag_days = 252
+    for col in ["usd_index", "sp500", "rio_tinto", "treasury_10y_yield"]:
+        df_model[f"{col}_lag"] = df_model[col].shift(lag_days)
+
+    # Calculate momentum features
+    df_model["copper_momentum_1y"] = df_model["copper_price"].pct_change(252)
+    df_model["sp500_momentum_1y"] = df_model["sp500"].pct_change(252)
+
+    # Target: 1-year forward copper price change
+    df_model["target"] = df_model["copper_price"].shift(-252) / df_model["copper_price"] - 1
+
+    # Drop NaN rows
+    df_model = df_model.dropna()
+
+    if len(df_model) < 100:
+        return None, None, None
+
+    # Features for model
+    feature_cols = ["usd_index", "sp500", "rio_tinto", "treasury_10y_yield",
+                    "copper_momentum_1y", "sp500_momentum_1y"]
+    X = df_model[feature_cols]
+    y = df_model["target"]
+
+    # Fit model
+    model = LinearRegression()
+    model.fit(X, y)
+
+    # Get feature importance
+    importance = pd.Series(model.coef_, index=feature_cols).sort_values(key=abs, ascending=False)
+
+    return model, feature_cols, importance
+
+
+def generate_forecast_scenarios(df, years=5):
+    """Generate bull, base, and bear case scenarios for 200WMA."""
+    last_date = df.index.max()
+    last_price = df["copper_price"].iloc[-1]
+    last_200wma = df["copper_sma_200w"].iloc[-1]
+
+    # Historical annual growth rates for 200WMA
+    df_valid = df.dropna(subset=["copper_sma_200w"])
+    annual_changes = df_valid["copper_sma_200w"].pct_change(252).dropna()
+
+    # Calculate percentiles for scenarios
+    bear_growth = annual_changes.quantile(0.20)  # 20th percentile
+    base_growth = annual_changes.median()         # Median
+    bull_growth = annual_changes.quantile(0.80)  # 80th percentile
+
+    # Generate future dates (trading days only, ~252 per year)
+    future_dates = pd.date_range(
+        start=last_date + timedelta(days=1),
+        periods=years * 252,
+        freq="B"  # Business days
+    )
+
+    # Project 200WMA for each scenario
+    scenarios = {}
+
+    for name, annual_rate in [("Bear", bear_growth), ("Base", base_growth), ("Bull", bull_growth)]:
+        daily_rate = (1 + annual_rate) ** (1/252) - 1
+        projected_values = [last_200wma]
+
+        for i in range(len(future_dates)):
+            next_val = projected_values[-1] * (1 + daily_rate)
+            projected_values.append(next_val)
+
+        scenarios[name] = {
+            "dates": future_dates,
+            "values": projected_values[1:],  # Exclude starting value
+            "annual_rate": annual_rate * 100,
+            "final_value": projected_values[-1]
+        }
+
+    return scenarios, {"bear": bear_growth, "base": base_growth, "bull": bull_growth}
+
+
+def generate_price_scenarios(df, assumptions, years=5):
+    """Generate price scenarios based on user assumptions."""
+    last_date = df.index.max()
+    last_price = df["copper_price"].iloc[-1]
+    last_200wma = df["copper_sma_200w"].iloc[-1]
+
+    future_dates = pd.date_range(
+        start=last_date + timedelta(days=1),
+        periods=years * 252,
+        freq="B"
+    )
+
+    scenarios = {}
+
+    for name, annual_rate in assumptions.items():
+        daily_rate = (1 + annual_rate / 100) ** (1/252) - 1
+
+        # Project 200WMA
+        projected_200wma = [last_200wma]
+        for i in range(len(future_dates)):
+            next_val = projected_200wma[-1] * (1 + daily_rate)
+            projected_200wma.append(next_val)
+
+        # Add some volatility around the trend for price projection
+        np.random.seed(42 + hash(name) % 100)
+        volatility = df["copper_price"].pct_change().std() * 0.5  # Reduced volatility
+
+        # Price tends to oscillate around 200WMA
+        price_values = []
+        current_premium = (last_price / last_200wma - 1)  # Current premium
+
+        for i, ma_val in enumerate(projected_200wma[1:]):
+            # Mean reversion toward 200WMA with some randomness
+            target_premium = current_premium * (0.998 ** (i+1))  # Slow decay toward MA
+            noise = np.random.normal(0, volatility * 0.3)
+            premium = target_premium + noise
+            premium = np.clip(premium, -0.3, 0.5)  # Cap extreme values
+            price_values.append(ma_val * (1 + premium))
+
+        scenarios[name] = {
+            "dates": future_dates,
+            "ma_values": projected_200wma[1:],
+            "price_values": price_values,
+            "annual_rate": annual_rate,
+            "final_ma": projected_200wma[-1],
+            "final_price": price_values[-1]
+        }
+
+    return scenarios
 
 
 def main():
@@ -142,10 +278,11 @@ def main():
     st.markdown("---")
 
     # Tab layout for different views
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "📈 Price Analysis",
         "🔄 Indicator Comparison",
         "📊 Correlation Matrix",
+        "🔮 Forecast",
         "📋 Data Table"
     ])
 
@@ -391,6 +528,222 @@ def main():
         st.plotly_chart(fig_bar, use_container_width=True)
 
     with tab4:
+        st.subheader("200-Week MA Forecast (5-Year Outlook)")
+
+        st.markdown("""
+        This forecast uses historical growth rates and user-adjustable assumptions
+        to project the 200-week moving average through 2031.
+        """)
+
+        # Sidebar controls for forecast (in main area for this tab)
+        st.markdown("### Scenario Assumptions")
+        st.markdown("*Adjust annual growth rates for the 200-Week MA:*")
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+            bear_rate = st.slider(
+                "Bear Case (%/year)",
+                min_value=-15.0,
+                max_value=5.0,
+                value=-5.0,
+                step=0.5,
+                help="Pessimistic scenario - declining demand, strong USD"
+            )
+
+        with col2:
+            base_rate = st.slider(
+                "Base Case (%/year)",
+                min_value=-5.0,
+                max_value=15.0,
+                value=5.0,
+                step=0.5,
+                help="Most likely scenario - moderate growth"
+            )
+
+        with col3:
+            bull_rate = st.slider(
+                "Bull Case (%/year)",
+                min_value=5.0,
+                max_value=25.0,
+                value=12.0,
+                step=0.5,
+                help="Optimistic scenario - energy transition, supply constraints"
+            )
+
+        # Generate scenarios
+        assumptions = {
+            "Bear": bear_rate,
+            "Base": base_rate,
+            "Bull": bull_rate
+        }
+
+        scenarios = generate_price_scenarios(df, assumptions, years=5)
+
+        # Current values
+        current_price = df["copper_price"].iloc[-1]
+        current_200wma = df["copper_sma_200w"].iloc[-1]
+
+        # Forecast metrics
+        st.markdown("### Projected Values (2031)")
+        m1, m2, m3, m4 = st.columns(4)
+
+        m1.metric("Current 200W MA", f"${current_200wma:.2f}")
+        m2.metric(
+            "Bear Case",
+            f"${scenarios['Bear']['final_ma']:.2f}",
+            f"{((scenarios['Bear']['final_ma']/current_200wma)-1)*100:+.0f}%",
+            delta_color="inverse"
+        )
+        m3.metric(
+            "Base Case",
+            f"${scenarios['Base']['final_ma']:.2f}",
+            f"{((scenarios['Base']['final_ma']/current_200wma)-1)*100:+.0f}%"
+        )
+        m4.metric(
+            "Bull Case",
+            f"${scenarios['Bull']['final_ma']:.2f}",
+            f"{((scenarios['Bull']['final_ma']/current_200wma)-1)*100:+.0f}%"
+        )
+
+        # Main forecast chart
+        st.markdown("### 200-Week MA Projection")
+
+        fig_forecast = go.Figure()
+
+        # Historical data (last 5 years for context)
+        hist_start = df.index.max() - timedelta(days=5*365)
+        df_hist = df[df.index >= hist_start]
+
+        # Historical price
+        fig_forecast.add_trace(
+            go.Scatter(
+                x=df_hist.index,
+                y=df_hist["copper_price"],
+                name="Historical Price",
+                line=dict(color="#B87333", width=1.5),
+                opacity=0.7
+            )
+        )
+
+        # Historical 200WMA
+        fig_forecast.add_trace(
+            go.Scatter(
+                x=df_hist.index,
+                y=df_hist["copper_sma_200w"],
+                name="Historical 200W MA",
+                line=dict(color="#2ECC71", width=2.5)
+            )
+        )
+
+        # Scenario projections
+        scenario_colors = {
+            "Bear": "#E74C3C",
+            "Base": "#3498DB",
+            "Bull": "#27AE60"
+        }
+
+        for name, data in scenarios.items():
+            # 200WMA projection
+            fig_forecast.add_trace(
+                go.Scatter(
+                    x=data["dates"],
+                    y=data["ma_values"],
+                    name=f"{name} Case ({data['annual_rate']:+.0f}%/yr)",
+                    line=dict(color=scenario_colors[name], width=2, dash="dash")
+                )
+            )
+
+            # Price projection (with uncertainty band)
+            fig_forecast.add_trace(
+                go.Scatter(
+                    x=data["dates"],
+                    y=data["price_values"],
+                    name=f"{name} Price Path",
+                    line=dict(color=scenario_colors[name], width=1),
+                    opacity=0.4,
+                    showlegend=False
+                )
+            )
+
+        # Add vertical line for "today"
+        fig_forecast.add_vline(
+            x=df.index.max(),
+            line_dash="dot",
+            line_color="gray",
+            annotation_text="Today",
+            annotation_position="top"
+        )
+
+        fig_forecast.update_layout(
+            height=600,
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            yaxis_title="Price (USD/lb)",
+            xaxis_title=""
+        )
+
+        st.plotly_chart(fig_forecast, use_container_width=True)
+
+        # Key drivers section
+        st.markdown("### Key Forecast Drivers")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.markdown("""
+            **Bullish Factors:**
+            - Energy transition (EVs, renewables, grid)
+            - Supply constraints (aging mines, long development)
+            - Weak USD environment
+            - China stimulus/infrastructure
+            - Data center/AI power demand
+            """)
+
+        with col2:
+            st.markdown("""
+            **Bearish Factors:**
+            - Global recession risk
+            - Strong USD / high rates
+            - China property weakness
+            - Substitution (aluminum, fiber)
+            - New mine supply coming online
+            """)
+
+        # Model insights
+        st.markdown("### Historical Pattern Analysis")
+
+        # Build and show model insights
+        model, features, importance = build_forecast_model(df)
+
+        if model is not None:
+            st.markdown("*Factors that historically predicted 1-year forward copper returns:*")
+
+            fig_importance = px.bar(
+                x=importance.values,
+                y=importance.index,
+                orientation="h",
+                title="Feature Importance (Regression Coefficients)",
+                color=importance.values,
+                color_continuous_scale="RdYlGn"
+            )
+            fig_importance.update_layout(
+                height=300,
+                showlegend=False,
+                yaxis_title="",
+                xaxis_title="Coefficient (effect on 1Y return)"
+            )
+            st.plotly_chart(fig_importance, use_container_width=True)
+
+            st.caption("""
+            *Note: Positive coefficient = higher values predict higher copper returns.
+            This is a simplified model for illustration - actual forecasting requires
+            more sophisticated approaches and external data sources.*
+            """)
+        else:
+            st.info("Insufficient data to build forecasting model.")
+
+    with tab5:
         st.subheader("Raw Data")
 
         # Summary statistics
